@@ -462,6 +462,13 @@ async def startup_event():
         for rifa_data in rifas_iniciais:
             rifa_obj = Rifa(**rifa_data)
             await db.rifas.insert_one(rifa_obj.dict())
+            
+            # Simula algumas participações aprovadas para mostrar progresso
+            if rifa_data["vendidos"] > 0:
+                await db.rifas.update_one(
+                    {"id": rifa_obj.id},
+                    {"$set": {"vendidos": rifa_data["vendidos"]}}
+                )
         
         logger.info("Rifas iniciais criadas")
 
