@@ -33,14 +33,20 @@ class RifasOficiaisAPITester:
             print(f"   📝 {details}")
         print()
 
-    def run_test(self, name, method, endpoint, expected_status=200, data=None, params=None):
+    def run_test(self, name, method, endpoint, expected_status=200, data=None, params=None, auth_required=False):
         """Execute a single API test"""
         url = f"{self.api_url}/{endpoint}" if endpoint else self.api_url
         headers = {'Content-Type': 'application/json'}
         
+        # Add authorization header if required and token is available
+        if auth_required and self.auth_token:
+            headers['Authorization'] = f'Bearer {self.auth_token}'
+        
         try:
             print(f"🔍 Testando: {name}")
             print(f"   🌐 URL: {url}")
+            if auth_required:
+                print(f"   🔐 Auth: {'Sim' if self.auth_token else 'Não disponível'}")
             
             if method == 'GET':
                 response = requests.get(url, headers=headers, params=params, timeout=10)
