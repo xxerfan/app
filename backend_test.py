@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Teste completo das APIs do backend Rifas Oficiais
-Testa todas as funcionalidades principais da aplicação
+Testa todas as funcionalidades principais da aplicação incluindo autenticação e área do cliente
 """
 
 import requests
@@ -16,6 +16,9 @@ class RifasOficiaisAPITester:
         self.tests_run = 0
         self.tests_passed = 0
         self.created_user_id = None
+        self.auth_token = None
+        self.participacao_id = None
+        self.rifa_id = None
 
     def log_test(self, name, success, details=""):
         """Log test results"""
