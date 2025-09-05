@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 import httpx
 import json
 import random
+import hashlib
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -46,7 +47,11 @@ class Usuario(BaseModel):
     telefone: str
     cidade: str
     estado: str
+    senha_hash: Optional[str] = None
     criado_em: datetime = Field(default_factory=datetime.utcnow)
+    ultima_compra: Optional[datetime] = None
+    total_compras: int = 0
+    total_gasto: float = 0.0
 
 class UsuarioCreate(BaseModel):
     nome: str
@@ -55,6 +60,24 @@ class UsuarioCreate(BaseModel):
     telefone: str
     cidade: str
     estado: str
+    senha: Optional[str] = None
+
+class UsuarioLogin(BaseModel):
+    email: EmailStr
+    senha: str
+
+class UsuarioResponse(BaseModel):
+    id: str
+    nome: str
+    email: str
+    cpf: str
+    telefone: str
+    cidade: str
+    estado: str
+    criado_em: datetime
+    ultima_compra: Optional[datetime]
+    total_compras: int
+    total_gasto: float
 
 class Rifa(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
@@ -67,6 +90,7 @@ class Rifa(BaseModel):
     data_sorteio: Optional[datetime] = None
     ganhador_id: Optional[str] = None
     criada_em: datetime = Field(default_factory=datetime.utcnow)
+    percentual_vendido: float = 0.0
 
 class RifaCreate(BaseModel):
     time: str
@@ -82,10 +106,25 @@ class Participacao(BaseModel):
     status_pagamento: str = "pendente"  # pendente, aprovado, rejeitado
     payment_id: Optional[str] = None
     criada_em: datetime = Field(default_factory=datetime.utcnow)
+    aprovada_em: Optional[datetime] = None
+    time_nome: Optional[str] = None
 
 class ParticipacaoCreate(BaseModel):
     rifa_id: str
     usuario_id: str
+
+class ParticipacaoResponse(BaseModel):
+    id: str
+    rifa_id: str
+    usuario_id: str
+    numero: int
+    valor_pago: float
+    status_pagamento: str
+    payment_id: Optional[str]
+    criada_em: datetime
+    aprovada_em: Optional[datetime]
+    time_nome: str
+    rifa_time: str
 
 class HistoriaCamisa(BaseModel):
     time: str
@@ -99,7 +138,38 @@ class PagamentoResponse(BaseModel):
     valor: float
     status: str
 
+class DashboardCliente(BaseModel):
+    usuario: UsuarioResponse
+    participacoes_ativas: List[ParticipacaoResponse]
+    historico_compras: List[ParticipacaoResponse]
+    estatisticas: dict
+
+class LoginResponse(BaseModel):
+    token: str
+    usuario: UsuarioResponse
+
 # ===== FUNÇÕES AUXILIARES =====
+def hash_senha(senha: str) -> str:
+    """Gera hash da senha"""
+    return hashlib.sha256(senha.encode()).hexdigest()
+
+def verificar_senha(senha: str, hash_armazenado: str) -> bool:
+    """Verifica se a senha está correta"""
+    return hash_senha(senha) == hash_armazenado
+
+def gerar_token(usuario_id: str) -> str:
+    """Gera token simples para autenticação"""
+    return f"token_{usuario_id}_{int(datetime.now().timestamp())}"
+
+async def obter_usuario_por_token(token: str) -> Optional[dict]:
+    """Obtém usuário pelo token"""
+    try:
+        usuario_id = token.split('_')[1]
+        usuario = await db.usuarios.find_one({"id": usuario_id})
+        return usuario
+    except:
+        return None
+
 async def gerar_numero_aleatorio(rifa_id: str) -> int:
     """Gera um número aleatório não usado para a rifa"""
     participacoes = await db.participacoes.find({"rifa_id": rifa_id}).to_list(1200)
@@ -111,18 +181,39 @@ async def gerar_numero_aleatorio(rifa_id: str) -> int:
     
     return random.choice(list(numeros_disponiveis))
 
-async def verificar_rifa_completa(rifa_id: str):
-    """Verifica se a rifa foi completada e realiza o sorteio"""
-    rifa = await db.rifas.find_one({"id": rifa_id})
-    if not rifa:
-        return
+async def atualizar_progresso_rifa(rifa_id: str):
+    """Atualiza o progresso da rifa baseado nas participações aprovadas"""
+    participacoes_aprovadas = await db.participacoes.count_documents({
+        "rifa_id": rifa_id, 
+        "status_pagamento": "aprovado"
+    })
     
+    rifa = await db.rifas.find_one({"id": rifa_id})
+    if rifa:
+        percentual = (participacoes_aprovadas / rifa["total"]) * 100
+        
+        await db.rifas.update_one(
+            {"id": rifa_id},
+            {
+                "$set": {
+                    "vendidos": participacoes_aprovadas,
+                    "percentual_vendido": round(percentual, 2)
+                }
+            }
+        )
+        
+        # Se completou, realiza sorteio
+        if participacoes_aprovadas >= rifa["total"]:
+            await realizar_sorteio(rifa_id)
+
+async def realizar_sorteio(rifa_id: str):
+    """Realiza o sorteio da rifa"""
     participacoes = await db.participacoes.find({
         "rifa_id": rifa_id, 
         "status_pagamento": "aprovado"
     }).to_list(1200)
     
-    if len(participacoes) >= rifa["total"]:
+    if participacoes:
         # Seleciona ganhador aleatório
         ganhador = random.choice(participacoes)
         
@@ -138,15 +229,32 @@ async def verificar_rifa_completa(rifa_id: str):
             }
         )
 
+async def atualizar_estatisticas_usuario(usuario_id: str):
+    """Atualiza estatísticas do usuário"""
+    participacoes = await db.participacoes.find({
+        "usuario_id": usuario_id,
+        "status_pagamento": "aprovado"
+    }).to_list(1000)
+    
+    total_compras = len(participacoes)
+    total_gasto = sum(p["valor_pago"] for p in participacoes)
+    ultima_compra = max([p["aprovada_em"] for p in participacoes], default=None)
+    
+    await db.usuarios.update_one(
+        {"id": usuario_id},
+        {
+            "$set": {
+                "total_compras": total_compras,
+                "total_gasto": total_gasto,
+                "ultima_compra": ultima_compra
+            }
+        }
+    )
+
 # ===== INTEGRAÇÃO GEMINI API (SIMULADA) =====
 async def gerar_historia_camisa_gemini(time: str) -> str:
     """
     🔑 INTEGRAÇÃO GEMINI API - ALTERE AQUI PARA USAR SUA CHAVE REAL
-    
-    Para usar a API real do Gemini, descomente e configure:
-    1. Substitua GEMINI_API_KEY pela sua chave real
-    2. Descomente o código de requisição HTTP real
-    3. Comente o return simulado abaixo
     """
     
     # ===== CÓDIGO SIMULADO (REMOVER EM PRODUÇÃO) =====
@@ -162,55 +270,11 @@ async def gerar_historia_camisa_gemini(time: str) -> str:
     }
     
     return historias_simuladas.get(time, f"A camisa do {time} carrega a história e paixão de seus torcedores, sendo um símbolo de tradição no futebol brasileiro.")
-    
-    # ===== CÓDIGO REAL PARA GEMINI API (DESCOMENTE QUANDO TIVER A CHAVE) =====
-    """
-    try:
-        url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
-        headers = {
-            'Content-Type': 'application/json',
-            'X-goog-api-key': GEMINI_API_KEY  # 🔑 SUA CHAVE REAL AQUI
-        }
-        
-        prompt = f'''Gere um parágrafo curto, emocionante e cativante (no máximo 3-4 frases) sobre a história e o significado da camisa do {time}. 
-        Mencione um ídolo ou um momento histórico inesquecível associado a ela. 
-        O objetivo é fazer um torcedor sentir orgulho e desejo por essa camisa.'''
-        
-        payload = {
-            "contents": [
-                {
-                    "parts": [
-                        {
-                            "text": prompt
-                        }
-                    ]
-                }
-            ]
-        }
-        
-        async with httpx.AsyncClient() as client:
-            response = await client.post(url, headers=headers, json=payload, timeout=10.0)
-            
-            if response.status_code == 200:
-                result = response.json()
-                return result['candidates'][0]['content']['parts'][0]['text']
-            else:
-                return f"A camisa do {time} carrega história e tradição do futebol brasileiro."
-                
-    except Exception as e:
-        logging.error(f"Erro na API Gemini: {e}")
-        return f"A camisa do {time} carrega história e tradição do futebol brasileiro."
-    """
 
 # ===== INTEGRAÇÃO MERCADO PAGO (SIMULADA) =====
 async def criar_pagamento_pix(valor: float, participacao_id: str) -> PagamentoResponse:
     """
     🔑 INTEGRAÇÃO MERCADO PAGO - ALTERE AQUI PARA USAR SUAS CREDENCIAIS REAIS
-    
-    Para usar a API real do Mercado Pago, descomente e configure:
-    1. Substitua MERCADO_PAGO_ACCESS_TOKEN pelo seu token real
-    2. Descomente o código de requisição HTTP real
-    3. Comente o return simulado abaixo
     """
     
     # ===== CÓDIGO SIMULADO (REMOVER EM PRODUÇÃO) =====
@@ -224,51 +288,73 @@ async def criar_pagamento_pix(valor: float, participacao_id: str) -> PagamentoRe
         valor=valor,
         status="pending"
     )
+
+# ===== ROTAS DE AUTENTICAÇÃO =====
+
+@api_router.post("/auth/cadastro", response_model=LoginResponse)
+async def cadastrar_usuario(usuario_data: UsuarioCreate):
+    # Verifica se email já existe
+    usuario_existente = await db.usuarios.find_one({"email": usuario_data.email})
+    if usuario_existente:
+        raise HTTPException(status_code=400, detail="Email já cadastrado")
     
-    # ===== CÓDIGO REAL PARA MERCADO PAGO (DESCOMENTE QUANDO TIVER AS CREDENCIAIS) =====
-    """
-    try:
-        url = "https://api.mercadopago.com/v1/payments"
-        headers = {
-            'Authorization': f'Bearer {MERCADO_PAGO_ACCESS_TOKEN}',  # 🔑 SEU TOKEN REAL AQUI
-            'Content-Type': 'application/json'
-        }
-        
-        payload = {
-            "transaction_amount": valor,
-            "description": f"Rifa Camisa Oficial - Participação {participacao_id}",
-            "payment_method_id": "pix",
-            "payer": {
-                "email": "test@test.com"
-            }
-        }
-        
-        async with httpx.AsyncClient() as client:
-            response = await client.post(url, headers=headers, json=payload, timeout=10.0)
-            
-            if response.status_code == 201:
-                result = response.json()
-                return PagamentoResponse(
-                    payment_id=result['id'],
-                    qr_code=result['point_of_interaction']['transaction_data']['qr_code'],
-                    qr_code_base64=result['point_of_interaction']['transaction_data']['qr_code_base64'],
-                    valor=valor,
-                    status=result['status']
-                )
-            else:
-                raise HTTPException(status_code=400, detail="Erro ao criar pagamento")
-                
-    except Exception as e:
-        logging.error(f"Erro na API Mercado Pago: {e}")
-        raise HTTPException(status_code=500, detail="Erro interno do servidor")
-    """
+    # Verifica se CPF já existe
+    cpf_existente = await db.usuarios.find_one({"cpf": usuario_data.cpf})
+    if cpf_existente:
+        raise HTTPException(status_code=400, detail="CPF já cadastrado")
+    
+    # Cria usuário
+    usuario_dict = usuario_data.dict()
+    if usuario_data.senha:
+        usuario_dict["senha_hash"] = hash_senha(usuario_data.senha)
+    del usuario_dict["senha"]
+    
+    usuario_obj = Usuario(**usuario_dict)
+    await db.usuarios.insert_one(usuario_obj.dict())
+    
+    # Gera token
+    token = gerar_token(usuario_obj.id)
+    
+    return LoginResponse(
+        token=token,
+        usuario=UsuarioResponse(**usuario_obj.dict())
+    )
 
-# ===== ROTAS DA API =====
+@api_router.post("/auth/login", response_model=LoginResponse)
+async def fazer_login(login_data: UsuarioLogin):
+    usuario = await db.usuarios.find_one({"email": login_data.email})
+    if not usuario:
+        raise HTTPException(status_code=401, detail="Email ou senha incorretos")
+    
+    if not usuario.get("senha_hash") or not verificar_senha(login_data.senha, usuario["senha_hash"]):
+        raise HTTPException(status_code=401, detail="Email ou senha incorretos")
+    
+    token = gerar_token(usuario["id"])
+    
+    return LoginResponse(
+        token=token,
+        usuario=UsuarioResponse(**usuario)
+    )
 
-# Usuários
+@api_router.get("/auth/perfil", response_model=UsuarioResponse)
+async def obter_perfil(authorization: HTTPAuthorizationCredentials = Depends(security)):
+    token = authorization.credentials
+    usuario = await obter_usuario_por_token(token)
+    
+    if not usuario:
+        raise HTTPException(status_code=401, detail="Token inválido")
+    
+    return UsuarioResponse(**usuario)
+
+# ===== ROTAS DE USUÁRIOS =====
+
 @api_router.post("/usuarios", response_model=Usuario)
 async def criar_usuario(usuario: UsuarioCreate):
+    # Para compatibilidade - sem senha
     usuario_dict = usuario.dict()
+    if "senha" in usuario_dict:
+        del usuario_dict["senha"]
+    
     usuario_obj = Usuario(**usuario_dict)
     await db.usuarios.insert_one(usuario_obj.dict())
     return usuario_obj
@@ -280,21 +366,19 @@ async def obter_usuario(usuario_id: str):
         raise HTTPException(status_code=404, detail="Usuário não encontrado")
     return Usuario(**usuario)
 
-# Rifas
+# ===== ROTAS DE RIFAS =====
+
 @api_router.get("/rifas", response_model=List[Rifa])
 async def listar_rifas():
     rifas = await db.rifas.find({"ativa": True}).to_list(100)
     
-    # Atualiza contadores de vendidos
+    # Atualiza contadores de vendidos para todas as rifas
     for rifa in rifas:
-        vendidos = await db.participacoes.count_documents({
-            "rifa_id": rifa["id"],
-            "status_pagamento": "aprovado"
-        })
-        rifa["vendidos"] = vendidos
-        await db.rifas.update_one({"id": rifa["id"]}, {"$set": {"vendidos": vendidos}})
+        await atualizar_progresso_rifa(rifa["id"])
     
-    return [Rifa(**rifa) for rifa in rifas]
+    # Busca rifas atualizadas
+    rifas_atualizadas = await db.rifas.find({"ativa": True}).to_list(100)
+    return [Rifa(**rifa) for rifa in rifas_atualizadas]
 
 @api_router.post("/rifas", response_model=Rifa)
 async def criar_rifa(rifa: RifaCreate):
@@ -309,17 +393,15 @@ async def obter_rifa(rifa_id: str):
     if not rifa:
         raise HTTPException(status_code=404, detail="Rifa não encontrada")
     
-    # Atualiza contador
-    vendidos = await db.participacoes.count_documents({
-        "rifa_id": rifa_id,
-        "status_pagamento": "aprovado"
-    })
-    rifa["vendidos"] = vendidos
-    await db.rifas.update_one({"id": rifa_id}, {"$set": {"vendidos": vendidos}})
+    # Atualiza progresso
+    await atualizar_progresso_rifa(rifa_id)
     
-    return Rifa(**rifa)
+    # Busca rifa atualizada
+    rifa_atualizada = await db.rifas.find_one({"id": rifa_id})
+    return Rifa(**rifa_atualizada)
 
-# Participações
+# ===== ROTAS DE PARTICIPAÇÕES =====
+
 @api_router.post("/participacoes", response_model=dict)
 async def criar_participacao(participacao: ParticipacaoCreate):
     # Verifica se a rifa existe e está ativa
@@ -335,7 +417,8 @@ async def criar_participacao(participacao: ParticipacaoCreate):
         rifa_id=participacao.rifa_id,
         usuario_id=participacao.usuario_id,
         numero=numero,
-        valor_pago=rifa["valor"]
+        valor_pago=rifa["valor"],
+        time_nome=rifa["time"]
     )
     
     await db.participacoes.insert_one(participacao_obj.dict())
@@ -365,13 +448,107 @@ async def confirmar_pagamento(participacao_id: str):
     # Simula aprovação do pagamento
     await db.participacoes.update_one(
         {"id": participacao_id},
-        {"$set": {"status_pagamento": "aprovado"}}
+        {
+            "$set": {
+                "status_pagamento": "aprovado",
+                "aprovada_em": datetime.utcnow()
+            }
+        }
     )
     
-    # Verifica se a rifa foi completada
-    await verificar_rifa_completa(participacao["rifa_id"])
+    # Atualiza progresso da rifa
+    await atualizar_progresso_rifa(participacao["rifa_id"])
+    
+    # Atualiza estatísticas do usuário
+    await atualizar_estatisticas_usuario(participacao["usuario_id"])
     
     return {"status": "pagamento_confirmado"}
+
+# ===== ROTAS DO DASHBOARD DO CLIENTE =====
+
+@api_router.get("/cliente/dashboard", response_model=DashboardCliente)
+async def obter_dashboard_cliente(authorization: HTTPAuthorizationCredentials = Depends(security)):
+    token = authorization.credentials
+    usuario = await obter_usuario_por_token(token)
+    
+    if not usuario:
+        raise HTTPException(status_code=401, detail="Token inválido")
+    
+    # Atualiza estatísticas do usuário
+    await atualizar_estatisticas_usuario(usuario["id"])
+    usuario_atualizado = await db.usuarios.find_one({"id": usuario["id"]})
+    
+    # Busca participações ativas (rifas ainda em andamento)
+    participacoes_ativas = []
+    participacoes_db = await db.participacoes.find({
+        "usuario_id": usuario["id"],
+        "status_pagamento": "aprovado"
+    }).to_list(1000)
+    
+    for participacao in participacoes_db:
+        rifa = await db.rifas.find_one({"id": participacao["rifa_id"]})
+        if rifa and rifa["ativa"]:
+            participacao_response = ParticipacaoResponse(
+                **participacao,
+                rifa_time=rifa["time"]
+            )
+            participacoes_ativas.append(participacao_response)
+    
+    # Busca histórico completo de compras
+    historico_compras = []
+    for participacao in participacoes_db:
+        rifa = await db.rifas.find_one({"id": participacao["rifa_id"]})
+        if rifa:
+            participacao_response = ParticipacaoResponse(
+                **participacao,
+                rifa_time=rifa["time"]
+            )
+            historico_compras.append(participacao_response)
+    
+    # Ordena por data mais recente
+    historico_compras.sort(key=lambda x: x.criada_em, reverse=True)
+    
+    # Estatísticas
+    rifas_ganhas = await db.rifas.count_documents({"ganhador_id": usuario["id"]})
+    
+    estatisticas = {
+        "total_participacoes": len(historico_compras),
+        "participacoes_ativas": len(participacoes_ativas),
+        "total_investido": usuario_atualizado["total_gasto"],
+        "rifas_ganhas": rifas_ganhas,
+        "ultima_compra": usuario_atualizado.get("ultima_compra")
+    }
+    
+    return DashboardCliente(
+        usuario=UsuarioResponse(**usuario_atualizado),
+        participacoes_ativas=participacoes_ativas,
+        historico_compras=historico_compras[:20],  # Últimas 20 compras
+        estatisticas=estatisticas
+    )
+
+@api_router.get("/cliente/participacoes", response_model=List[ParticipacaoResponse])
+async def listar_participacoes_cliente(authorization: HTTPAuthorizationCredentials = Depends(security)):
+    token = authorization.credentials
+    usuario = await obter_usuario_por_token(token)
+    
+    if not usuario:
+        raise HTTPException(status_code=401, detail="Token inválido")
+    
+    participacoes = await db.participacoes.find({
+        "usuario_id": usuario["id"]
+    }).sort("criada_em", -1).to_list(100)
+    
+    resultado = []
+    for participacao in participacoes:
+        rifa = await db.rifas.find_one({"id": participacao["rifa_id"]})
+        if rifa:
+            participacao_response = ParticipacaoResponse(
+                **participacao,
+                rifa_time=rifa["time"]
+            )
+            resultado.append(participacao_response)
+    
+    return resultado
 
 # História das camisas
 @api_router.post("/historia-camisa", response_model=HistoriaCamisa)
@@ -449,7 +626,7 @@ async def startup_event():
     
     if rifas_existentes == 0:
         rifas_iniciais = [
-            {"time": "Flamengo", "imagem_url": "https://placehold.co/600x600/C8102E/000000?text=CRF", "vendidos": 1050},
+            {"time": "Flamengo", "imagem_url": "https://placehold.co/600x600/C8102E/000000?text=CRF", "vendidos": 350},
             {"time": "Corinthians", "imagem_url": "https://placehold.co/600x600/000000/FFFFFF?text=SCCP", "vendidos": 890},
             {"time": "Palmeiras", "imagem_url": "https://placehold.co/600x600/006437/FFFFFF?text=SEP", "vendidos": 1150},
             {"time": "São Paulo", "imagem_url": "https://placehold.co/600x600/FF0000/FFFFFF?text=SPFC", "vendidos": 750},
@@ -461,16 +638,10 @@ async def startup_event():
         
         for rifa_data in rifas_iniciais:
             rifa_obj = Rifa(**rifa_data)
+            rifa_obj.percentual_vendido = (rifa_data["vendidos"] / 1200) * 100
             await db.rifas.insert_one(rifa_obj.dict())
-            
-            # Simula algumas participações aprovadas para mostrar progresso
-            if rifa_data["vendidos"] > 0:
-                await db.rifas.update_one(
-                    {"id": rifa_obj.id},
-                    {"$set": {"vendidos": rifa_data["vendidos"]}}
-                )
         
-        logger.info("Rifas iniciais criadas")
+        logger.info("Rifas iniciais criadas com progresso simulado")
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
